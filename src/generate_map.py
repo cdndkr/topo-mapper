@@ -1,38 +1,50 @@
 """
 Stage 1: Data Acquisition & Label Overlay Generator
 ---------------------------------------------------
-1. Geocodes a location name -> computes a bounding box of size `bbox_km` x `bbox_km`.
-2. Downloads AWS Open Data Terrarium elevation PNG tiles, decodes them to meters,
-   and stitches/crops them into a 16-bit grayscale heightmap (`heightmap.png`).
-3. Fetches OpenStreetMap roads, rivers, towns, and landmarks via OSMnx and draws
-   a pixel-aligned transparent PNG (`overlay.png`) using Web Mercator (EPSG:3857).
-4. Launches Blender in headless mode to run `render_blender.py` and produce the
-   final shaded-relief map.
+High-Level Pipeline:
+1. Geocoding (`get_bbox`): Converts a place name into a center lat/lon and expands
+   it into a square geographic bounding box (`south`, `west`, `north`, `east`) in degrees.
+2. Elevation DEM (`build_heightmap`): Fetches Web Mercator XYZ elevation tiles from AWS
+   Terrarium, decodes RGB pixels into physical meters, stitches them onto a NumPy canvas,
+   crops to the exact bounding-box pixel bounds, zeros out ocean depth without skewing
+   land elevation, and writes a 16-bit grayscale PNG (`heightmap.png`).
+3. Vector Overlay (`build_overlay`): Posts one compact Overpass QL query (`out geom;`)
+   with a compliant User-Agent and local caching (skipping empty responses), projects
+   geometries into Web Mercator (`EPSG:3857`), and saves a transparent `overlay.png`.
+4. Headless Render (`main`): Writes `meta.json` and spawns Blender in background mode
+   with `--python-exit-code 1` to execute `render_blender.py`.
 """
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
+from pathlib import Path
 
-import geopandas as gpd
 import matplotlib.patheffects as pe
 import matplotlib.pyplot as plt
 import numpy as np
 import osmnx as ox
 import requests
 from PIL import Image
-from shapely.geometry import box
+
+USER_AGENT = "topo-mapper/0.1 (https://github.com/cdndkr/topo-mapper)"
+ox.settings.use_cache = True
+ox.settings.http_user_agent = USER_AGENT
+
+SCRIPT_DIR = Path(__file__).resolve().parent
 
 
 # ---------------------------------------------------------------------------
 # Coordinate & Web Mercator Tile Helpers
 # ---------------------------------------------------------------------------
 def latlon_to_tile(lat: float, lon: float, z: int) -> tuple[int, int]:
-    """Convert WGS84 lat/lon to Web Mercator slippy-map tile indices (x, y)."""
+    """Convert WGS84 lat/lon (degrees) to integer XYZ slippy-map tile coordinates."""
     lat_rad = math.radians(lat)
     n = 2.0 ** z
     xtile = int((lon + 180.0) / 360.0 * n)
@@ -41,7 +53,7 @@ def latlon_to_tile(lat: float, lon: float, z: int) -> tuple[int, int]:
 
 
 def latlon_to_mercator(lat: float, lon: float) -> tuple[float, float]:
-    """Convert WGS84 lat/lon to EPSG:3857 meters (matches OSMnx projection)."""
+    """Project WGS84 lat/lon (degrees) into Web Mercator meters (EPSG:3857)."""
     r = 6378137.0
     x = r * math.radians(lon)
     y = r * math.log(math.tan(math.pi / 4.0 + math.radians(lat) / 2.0))
@@ -49,7 +61,7 @@ def latlon_to_mercator(lat: float, lon: float) -> tuple[float, float]:
 
 
 def pick_zoom_level(bbox_km: float) -> int:
-    """Choose a Terrarium tile zoom level balancing detail vs. download size."""
+    """Pick a Terrarium zoom level balancing sharpness and tile count."""
     if bbox_km <= 20:
         return 12
     if bbox_km <= 80:
@@ -65,13 +77,12 @@ def pick_zoom_level(bbox_km: float) -> int:
 # Step 1: Geocode Location & Build Bounding Box
 # ---------------------------------------------------------------------------
 def get_bbox(location: str, bbox_km: float) -> tuple[float, float, float, float]:
-    """Return (south, west, north, east) centered on `location`."""
+    """Geocode `location` via Nominatim and return `(south, west, north, east)`."""
     gdf = ox.geocode_to_gdf(location)
     centroid = gdf.geometry.iloc[0].centroid
     center_lat, center_lon = centroid.y, centroid.x
 
     half_km = bbox_km / 2.0
-    # 1 deg latitude ~ 111.32 km; longitude scales by cos(lat)
     d_lat = half_km / 111.32
     d_lon = half_km / (111.32 * math.cos(math.radians(center_lat)))
 
@@ -86,37 +97,55 @@ def get_bbox(location: str, bbox_km: float) -> tuple[float, float, float, float]
 # ---------------------------------------------------------------------------
 # Step 2: Download & Stitch AWS Terrarium Elevation Tiles
 # ---------------------------------------------------------------------------
-def fetch_tile(args):
+def fetch_tile(args: tuple[int, int, int]) -> tuple[int, int, np.ndarray]:
+    """
+    Download one 256x256 AWS Terrarium PNG tile and decode RGB channels into
+    physical elevation in meters: `(R * 256 + G + B / 256) - 32768`.
+    """
     z, x, y = args
     url = f"https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
     resp = requests.get(url, timeout=15)
     resp.raise_for_status()
+
     img = np.asarray(Image.open(BytesIO(resp.content)).convert("RGB"), dtype=np.float32)
-    # Terrarium encoding: height (meters) = (R * 256 + G + B / 256) - 32768
     elev = (img[:, :, 0] * 256.0 + img[:, :, 1] + img[:, :, 2] / 256.0) - 32768.0
     return (x, y, elev)
 
 
-def build_heightmap(south: float, west: float, north: float, east: float, z: int, out_path: str):
-    """Download Terrarium tiles covering bbox and save a 16-bit PNG heightmap."""
+def build_heightmap(
+    south: float, west: float, north: float, east: float, z: int, out_path: str
+) -> tuple[int, int, float, float]:
+    """
+    Download all elevation tiles intersecting `(south, west, north, east)`, stitch them
+    onto a float32 canvas, crop to the exact bounding-box pixels, zero out ocean depth
+    without skewing land elevation, and write a 16-bit grayscale PNG (`out_path`).
+    """
+    # Step 1: Determine the integer tile index range covering the bounding box.
+    # Y increases southward in slippy-map tile coordinates, so `north` -> `y_min`.
     x_min, y_min = latlon_to_tile(north, west, z)
     x_max, y_max = latlon_to_tile(south, east, z)
 
-    tile_coords = [(z, x, y) for x in range(x_min, x_max + 1) for y in range(y_min, y_max + 1)]
-    print(f"[DEM] Downloading {len(tile_coords)} Terrarium tiles at zoom {z}...")
+    tile_coords = [
+        (z, x, y)
+        for x in range(x_min, x_max + 1)
+        for y in range(y_min, y_max + 1)
+    ]
+    print(f"[DEM] Downloading {len(tile_coords)} Terrarium tiles at zoom {z}...", flush=True)
 
+    # Step 2: Allocate a blank float32 mosaic sized for the full grid of 256x256 tiles.
     nx = x_max - x_min + 1
     ny = y_max - y_min + 1
     canvas = np.zeros((ny * 256, nx * 256), dtype=np.float32)
 
+    # Step 3: Download tiles concurrently and paste each 256x256 patch into the mosaic.
     with ThreadPoolExecutor(max_workers=8) as ex:
         for x, y, elev in ex.map(fetch_tile, tile_coords):
             col = (x - x_min) * 256
             row = (y - y_min) * 256
             canvas[row : row + 256, col : col + 256] = elev
 
-    # Crop precisely to requested bbox within the stitched tile grid
-    def tile_to_px(lat, lon):
+    # Step 4: Crop the mosaic down to the exact sub-tile pixel coordinates of the bbox.
+    def tile_to_px(lat: float, lon: float) -> tuple[int, int]:
         n = 2.0 ** z
         fx = (lon + 180.0) / 360.0 * n - x_min
         lat_rad = math.radians(lat)
@@ -125,20 +154,39 @@ def build_heightmap(south: float, west: float, north: float, east: float, z: int
 
     px_left, px_top = tile_to_px(north, west)
     px_right, px_bottom = tile_to_px(south, east)
+
     cropped = canvas[
         max(0, px_top) : min(canvas.shape[0], px_bottom),
         max(0, px_left) : min(canvas.shape[1], px_right),
     ]
 
-    min_elev = float(np.nanmin(cropped))
-    max_elev = float(np.nanmax(cropped))
-    span = max(max_elev - min_elev, 1.0)
-    print(f"[DEM] Elevation range: {min_elev:.1f} m to {max_elev:.1f} m")
+    # Step 5: Zero out ocean bathymetry WITHOUT skewing land elevation.
+    # - Water pixels (<= 0.0 m) are set strictly to 0.
+    # - Land pixels (> 0.0 m) are normalized linearly using ONLY land min/max into
+    #   [1..65535] so offshore trenches never compress or shift land slopes.
+    raw_min = float(np.nanmin(cropped))
+    raw_max = float(np.nanmax(cropped))
+    land_mask = cropped > 0.0
 
-    # Normalize to 16-bit integer (0..65535) for smooth Blender displacement
-    norm = np.clip((cropped - min_elev) / span, 0.0, 1.0)
-    height_u16 = (norm * 65535.0).astype(np.uint16)
-    Image.fromarray(height_u16, mode="I;16").save(out_path)
+    height_u16 = np.zeros_like(cropped, dtype=np.uint16)
+    if np.any(land_mask):
+        land_min = float(np.nanmin(cropped[land_mask]))
+        land_max = float(np.nanmax(cropped[land_mask]))
+        span = max(land_max - land_min, 1.0)
+        norm_land = np.clip((cropped[land_mask] - land_min) / span, 0.0, 1.0)
+        height_u16[land_mask] = (1.0 + norm_land * 65534.0).astype(np.uint16)
+        min_elev, max_elev = land_min, land_max
+    else:
+        min_elev, max_elev = 0.0, max(raw_max, 1.0)
+
+    print(
+        f"[DEM] Land range: {min_elev:.1f} m to {max_elev:.1f} m "
+        f"(raw min: {raw_min:.1f} m; ocean zeroed)",
+        flush=True,
+    )
+
+    # Step 6: Save as 16-bit grayscale PNG (Pillow infers 'I;16' from uint16 array).
+    Image.fromarray(height_u16).save(out_path)
 
     return cropped.shape[1], cropped.shape[0], min_elev, max_elev
 
@@ -146,10 +194,57 @@ def build_heightmap(south: float, west: float, north: float, east: float, z: int
 # ---------------------------------------------------------------------------
 # Step 3: Fetch OSM Vectors & Render Pixel-Aligned Label Overlay
 # ---------------------------------------------------------------------------
-def build_overlay(south: float, west: float, north: float, east: float,
-                  out_path: str, img_size: int = 2048, bbox_km: float = 50.0):
-    """Fetch rivers, roads, towns, and landmarks from OSM and render transparent PNG."""
-    bbox_tuple = (west, south, east, north)  # OSMnx 2.x order: (left, bottom, right, top)
+def query_overpass_cached(ql: str, cache_dir: str = "cache") -> dict:
+    """
+    Post Overpass QL directly with a compliant User-Agent, `out geom;` (avoids
+    expensive recursive node expansion), and local JSON caching. Empty responses
+    are never cached so transient server-side timeouts can be retried cleanly.
+    """
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_file = os.path.join(cache_dir, f"overpass_{hashlib.sha1(ql.encode()).hexdigest()}.json")
+    if os.path.exists(cache_file):
+        print(f"[OSM] Loaded cached Overpass response -> {cache_file}", flush=True)
+        with open(cache_file, "r") as f:
+            return json.load(f)
+
+    endpoints = [
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.private.coffee/api/interpreter",
+    ]
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    last_err = None
+    for url in endpoints:
+        try:
+            print(f"[OSM] Querying {url} ...", flush=True)
+            resp = requests.post(url, data={"data": ql}, headers=headers, timeout=60)
+            resp.raise_for_status()
+            ctype = resp.headers.get("content-type", "")
+            if "json" not in ctype.lower():
+                raise ValueError(f"Non-JSON response ({ctype or 'no content-type'})")
+            data = resp.json()
+            if "remark" in data:
+                print(f"[OSM] Overpass remark: {data['remark']}", flush=True)
+            if data.get("elements"):
+                with open(cache_file, "w") as f:
+                    json.dump(data, f)
+            return data
+        except Exception as e:
+            print(f"[OSM] {url} failed ({e})", flush=True)
+            last_err = e
+    raise RuntimeError(f"All Overpass endpoints failed: {last_err}")
+
+
+def build_overlay(
+    south: float,
+    west: float,
+    north: float,
+    east: float,
+    out_path: str,
+    img_size: int = 2048,
+    bbox_km: float = 50.0,
+    skip_osm: bool = False,
+) -> None:
+    """Render rivers, highways, towns, and peaks to a pixel-aligned transparent PNG."""
     merc_left, merc_bottom = latlon_to_mercator(south, west)
     merc_right, merc_top = latlon_to_mercator(north, east)
 
@@ -160,72 +255,147 @@ def build_overlay(south: float, west: float, north: float, east: float,
     ax.set_ylim(merc_bottom, merc_top)
     ax.axis("off")
 
+    if skip_osm:
+        plt.subplots_adjust(left=0, right=1, top=1, bottom=0)
+        plt.savefig(out_path, dpi=200, transparent=True, pad_inches=0)
+        plt.close(fig)
+        print(f"[OSM] Skipped Overpass query; saved blank overlay -> {out_path}", flush=True)
+        return
+
     halo = [pe.withStroke(linewidth=3.0, foreground="black", alpha=0.85)]
+    place_rx = "city|town" if bbox_km > 100 else "city|town|village"
+    bb = f"{south:.5f},{west:.5f},{north:.5f},{east:.5f}"
 
-    # Helper to safely fetch & project OSM layers to EPSG:3857
-    def fetch_layer(tags):
-        try:
-            gdf = ox.features_from_bbox(bbox=bbox_tuple, tags=tags)
-            if gdf is not None and len(gdf) > 0:
-                return gdf.to_crs(epsg=3857)
-        except Exception as e:
-            print(f"[OSM] Skipped tags {tags}: {e}")
-        return None
+    # Filter rivers to named ways and highways to motorway|trunk so dense metro boxes
+    # complete within Overpass time limits.
+    ql = f"""
+    [out:json][timeout:55];
+    (
+      way["waterway"="river"]["name"]({bb});
+      way["highway"~"^(motorway|trunk)$"]({bb});
+      node["place"~"^({place_rx})$"]["name"]({bb});
+      node["natural"="peak"]["name"]({bb});
+    );
+    out geom;
+    """
 
-    # 1. Rivers & waterways
-    water_tags = {"waterway": ["river"]} if bbox_km > 120 else {"waterway": ["river", "stream"]}
-    water = fetch_layer(water_tags)
-    if water is not None:
-        water.plot(ax=ax, color="#3b82f6", linewidth=1.4 if bbox_km > 100 else 1.0, alpha=0.9)
+    try:
+        data = query_overpass_cached(ql)
+        elements = data.get("elements", [])
+    except Exception as e:
+        print(f"[OSM] Falling back to blank overlay ({e})", flush=True)
+        elements = []
 
-    # 2. Major roads
-    road_types = ["motorway", "trunk"] if bbox_km > 120 else ["motorway", "trunk", "primary"]
-    roads = fetch_layer({"highway": road_types})
-    if roads is not None:
-        roads.plot(ax=ax, color="#f59e0b", linewidth=0.9, alpha=0.85)
+    places = []
+    peaks = []
 
-    # 3. Towns & cities (prioritize larger settlements on wide maps)
-    place_types = ["city", "town"] if bbox_km > 100 else ["city", "town", "village"]
-    places = fetch_layer({"place": place_types})
-    if places is not None and "name" in places.columns:
-        places = places.dropna(subset=["name"]).drop_duplicates(subset=["name"])
-        for _, row in places.head(35).iterrows():
-            pt = row.geometry.centroid
-            if merc_left <= pt.x <= merc_right and merc_bottom <= pt.y <= merc_top:
-                ax.scatter(pt.x, pt.y, s=22, color="white", edgecolors="black", linewidths=0.8, zorder=5)
-                ax.text(pt.x, pt.y + (merc_top - merc_bottom) * 0.012, str(row["name"]),
-                        color="white", fontsize=8, fontweight="bold", ha="center",
-                        path_effects=halo, zorder=6)
+    for el in elements:
+        tags = el.get("tags", {})
+        el_type = el.get("type")
 
-    # 4. Mountain peaks / landmarks
-    peaks = fetch_layer({"natural": ["peak"]})
-    if peaks is not None and "name" in peaks.columns:
-        peaks = peaks.dropna(subset=["name"]).drop_duplicates(subset=["name"])
-        for _, row in peaks.head(20).iterrows():
-            pt = row.geometry.centroid
-            if merc_left <= pt.x <= merc_right and merc_bottom <= pt.y <= merc_top:
-                ax.scatter(pt.x, pt.y, marker="^", s=24, color="#fef08a", edgecolors="black", linewidths=0.6, zorder=5)
-                ax.text(pt.x, pt.y - (merc_top - merc_bottom) * 0.014, str(row["name"]),
-                        color="#fef08a", fontsize=6.5, ha="center",
-                        path_effects=halo, zorder=6)
+        if el_type == "way" and "geometry" in el:
+            coords = [latlon_to_mercator(pt["lat"], pt["lon"]) for pt in el["geometry"]]
+            if len(coords) < 2:
+                continue
+            xs, ys = zip(*coords)
+            if tags.get("waterway") == "river":
+                ax.plot(xs, ys, color="#3b82f6", linewidth=1.3, alpha=0.9, zorder=3)
+            elif "highway" in tags:
+                ax.plot(xs, ys, color="#f59e0b", linewidth=0.9, alpha=0.85, zorder=4)
 
+        elif el_type == "node" and "name" in tags:
+            px, py = latlon_to_mercator(el["lat"], el["lon"])
+            if not (merc_left <= px <= merc_right and merc_bottom <= py <= merc_top):
+                continue
+            if "place" in tags:
+                places.append((px, py, tags["name"]))
+            elif tags.get("natural") == "peak":
+                try:
+                    ele = float(str(tags.get("ele", "-1")).split()[0])
+                except ValueError:
+                    ele = -1.0
+                peaks.append((ele, px, py, tags["name"]))
+
+    # Deduplicate and plot towns/cities
+    seen_places = set()
+    for px, py, name in places:
+        if name in seen_places or len(seen_places) >= 35:
+            continue
+        seen_places.add(name)
+        ax.scatter(px, py, s=22, color="white", edgecolors="black", linewidths=0.8, zorder=5)
+        ax.text(
+            px,
+            py + (merc_top - merc_bottom) * 0.012,
+            name,
+            color="white",
+            fontsize=8,
+            fontweight="bold",
+            ha="center",
+            path_effects=halo,
+            zorder=6,
+        )
+
+    # Sort peaks highest-first, deduplicate, and plot top 20
+    peaks.sort(key=lambda item: item[0], reverse=True)
+    seen_peaks = set()
+    for _, px, py, name in peaks:
+        if name in seen_peaks or len(seen_peaks) >= 20:
+            continue
+        seen_peaks.add(name)
+        ax.scatter(px, py, marker="^", s=24, color="#fef08a", edgecolors="black", linewidths=0.6, zorder=5)
+        ax.text(
+            px,
+            py - (merc_top - merc_bottom) * 0.014,
+            name,
+            color="#fef08a",
+            fontsize=6.5,
+            ha="center",
+            path_effects=halo,
+            zorder=6,
+        )
+
+    print(
+        f"[OSM] Plotted {len(seen_places)} places, {len(seen_peaks)} peaks, and {len(elements)} total features.",
+        flush=True,
+    )
     plt.subplots_adjust(left=0, right=1, top=1, bottom=0)
     plt.savefig(out_path, dpi=200, transparent=True, pad_inches=0)
     plt.close(fig)
-    print(f"[OSM] Saved label overlay -> {out_path}")
+    print(f"[OSM] Saved label overlay -> {out_path}", flush=True)
 
 
 # ---------------------------------------------------------------------------
 # Main Entrypoint
 # ---------------------------------------------------------------------------
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Generate a 3D Blender topographic map with OSM labels.")
     parser.add_argument("--location", type=str, required=True, help="e.g. 'Issaquah, WA' or 'British Columbia'")
     parser.add_argument("--bbox_km", type=float, default=60.0, help="Width/height of bounding box in km")
     parser.add_argument("--res", type=int, default=2048, help="Output image resolution (square pixels)")
     parser.add_argument("--out_dir", type=str, default="output_map", help="Directory for intermediates & final PNG")
     parser.add_argument("--z_scale", type=float, default=2.5, help="Vertical exaggeration in Blender")
+    parser.add_argument("--skip_osm", action="store_true", help="Skip Overpass label query for fast terrain-only test")
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="AUTO",
+        choices=["AUTO", "OPTIX", "CUDA", "CPU"],
+        help="Blender Cycles render device (default: AUTO tries OPTIX/HIP/METAL/ONEAPI then CPU)",
+    )
+    parser.add_argument(
+        "--blender_bin",
+        type=str,
+        default=os.environ.get("BLENDER_BIN", "blender"),
+        help="Path or command name for Blender executable",
+    )
     args = parser.parse_args()
+
+    blender_exe = shutil.which(args.blender_bin)
+    if not blender_exe:
+        raise FileNotFoundError(
+            f"Could not find Blender executable '{args.blender_bin}'. "
+            "Install it or pass `--blender_bin /path/to/blender`."
+        )
 
     os.makedirs(args.out_dir, exist_ok=True)
     heightmap_path = os.path.abspath(os.path.join(args.out_dir, "heightmap.png"))
@@ -233,15 +403,24 @@ def main():
     render_path = os.path.abspath(os.path.join(args.out_dir, "final_map.png"))
     meta_path = os.path.abspath(os.path.join(args.out_dir, "meta.json"))
 
-    print(f"[1/4] Geocoding '{args.location}' ({args.bbox_km} km box)...")
+    print(f"[1/4] Geocoding '{args.location}' ({args.bbox_km} km box)...", flush=True)
     south, west, north, east = get_bbox(args.location, args.bbox_km)
     z = pick_zoom_level(args.bbox_km)
 
-    print("[2/4] Building 16-bit heightmap...")
+    print("[2/4] Building 16-bit heightmap...", flush=True)
     w, h, min_e, max_e = build_heightmap(south, west, north, east, z, heightmap_path)
 
-    print("[3/4] Rendering OSM vector & label overlay...")
-    build_overlay(south, west, north, east, overlay_path, img_size=args.res, bbox_km=args.bbox_km)
+    print("[3/4] Rendering OSM vector & label overlay...", flush=True)
+    build_overlay(
+        south,
+        west,
+        north,
+        east,
+        overlay_path,
+        img_size=args.res,
+        bbox_km=args.bbox_km,
+        skip_osm=args.skip_osm,
+    )
 
     meta = {
         "location": args.location,
@@ -253,15 +432,25 @@ def main():
         "min_elev": min_e,
         "max_elev": max_e,
         "aspect": w / max(h, 1),
+        "device": args.device,
     }
     with open(meta_path, "w") as f:
         json.dump(meta, f, indent=2)
 
-    print("[4/4] Launching Blender headless render...")
-    blender_script = os.path.abspath("render_blender.py")
-    cmd = ["blender", "--background", "--python", blender_script, "--", meta_path]
+    print("[4/4] Launching Blender headless render...", flush=True)
+    blender_script = str(SCRIPT_DIR / "render_blender.py")
+    cmd = [
+        blender_exe,
+        "--background",
+        "--python-exit-code",
+        "1",
+        "--python",
+        blender_script,
+        "--",
+        meta_path,
+    ]
     subprocess.run(cmd, check=True)
-    print(f"\nDone! Final map saved to: {render_path}")
+    print(f"\nDone! Final map saved to: {render_path}", flush=True)
 
 
 if __name__ == "__main__":
