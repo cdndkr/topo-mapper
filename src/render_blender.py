@@ -115,16 +115,18 @@ disp.inputs["Midlevel"].default_value = 0.0
 ramp = nt.nodes.new("ShaderNodeValToRGB")
 elems = ramp.color_ramp.elements
 elems[0].position = 0.0
-elems[0].color = (0.14, 0.36, 0.16, 1.0)  # Deep valley green
-elems[1].position = 0.35
-elems[1].color = (0.38, 0.56, 0.24, 1.0)  # Forest green
+elems[0].color = (0.06, 0.18, 0.34, 1.0)    # Ocean / Puget Sound (strictly height = 0)
+elems[1].position = 0.002
+elems[1].color = (0.14, 0.36, 0.16, 1.0)    # Deep valley green (land > 0)
 
-e2 = ramp.color_ramp.elements.new(0.62)
-e2.color = (0.68, 0.62, 0.40, 1.0)        # Alpine tan / meadow
-e3 = ramp.color_ramp.elements.new(0.82)
-e3.color = (0.48, 0.44, 0.40, 1.0)        # Exposed mountain rock
-e4 = ramp.color_ramp.elements.new(0.95)
-e4.color = (0.94, 0.95, 0.96, 1.0)        # Snow ridge
+e2 = ramp.color_ramp.elements.new(0.35)
+e2.color = (0.38, 0.56, 0.24, 1.0)          # Forest green
+e3 = ramp.color_ramp.elements.new(0.62)
+e3.color = (0.68, 0.62, 0.40, 1.0)          # Alpine tan / meadow
+e4 = ramp.color_ramp.elements.new(0.82)
+e4.color = (0.48, 0.44, 0.40, 1.0)          # Exposed mountain rock
+e5 = ramp.color_ramp.elements.new(0.95)
+e5.color = (0.94, 0.95, 0.96, 1.0)          # Snow ridge
 
 ov_tex = nt.nodes.new("ShaderNodeTexImage")
 ov_tex.image = bpy.data.images.load(OVERLAY)

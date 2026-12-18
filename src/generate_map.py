@@ -269,15 +269,16 @@ def build_overlay(
     # Filter rivers to named ways and highways to motorway|trunk so dense metro boxes
     # complete within Overpass time limits.
     ql = f"""
-    [out:json][timeout:55];
-    (
-      way["waterway"="river"]["name"]({bb});
-      way["highway"~"^(motorway|trunk)$"]({bb});
-      node["place"~"^({place_rx})$"]["name"]({bb});
-      node["natural"="peak"]["name"]({bb});
-    );
-    out geom;
-    """
+        [out:json][timeout:55];
+        (
+        way["natural"="water"]({bb});
+        way["waterway"="river"]["name"]({bb});
+        way["highway"~"^(motorway|trunk)$"]({bb});
+        node["place"~"^({place_rx})$"]["name"]({bb});
+        node["natural"="peak"]["name"]({bb});
+        );
+        out geom;
+        """
 
     try:
         data = query_overpass_cached(ql)
@@ -298,7 +299,9 @@ def build_overlay(
             if len(coords) < 2:
                 continue
             xs, ys = zip(*coords)
-            if tags.get("waterway") == "river":
+            if tags.get("natural") == "water" and len(coords) >= 3:
+                ax.fill(xs, ys, color="#1d4ed8", alpha=0.85, zorder=2)
+            elif tags.get("waterway") == "river":
                 ax.plot(xs, ys, color="#3b82f6", linewidth=1.3, alpha=0.9, zorder=3)
             elif "highway" in tags:
                 ax.plot(xs, ys, color="#f59e0b", linewidth=0.9, alpha=0.85, zorder=4)
