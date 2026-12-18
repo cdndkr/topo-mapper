@@ -1,18 +1,24 @@
 """
 Stage 1: Data Acquisition & Label Overlay Generator
 ---------------------------------------------------
-High-Level Pipeline:
-1. Geocoding (`get_bbox`): Converts a place name into a center lat/lon and expands
-   it into a square geographic bounding box (`south`, `west`, `north`, `east`) in degrees.
-2. Elevation DEM (`build_heightmap`): Fetches Web Mercator XYZ elevation tiles from AWS
-   Terrarium, decodes RGB pixels into physical meters, stitches them onto a NumPy canvas,
-   crops to the exact bounding-box pixel bounds, zeros out ocean depth without skewing
-   land elevation, and writes a 16-bit grayscale PNG (`heightmap.png`).
-3. Vector Overlay (`build_overlay`): Posts one compact Overpass QL query (`out geom;`)
-   with a compliant User-Agent and local caching (skipping empty responses), projects
-   geometries into Web Mercator (`EPSG:3857`), and saves a transparent `overlay.png`.
-4. Headless Render (`main`): Writes `meta.json` and spawns Blender in background mode
-   with `--python-exit-code 1` to execute `render_blender.py`.
+GIS & Cartography Architecture:
+1. Geocoding (`get_bbox`):
+   - Converts a place name into a centroid in WGS84 (EPSG:4326, lat/lon degrees).
+   - Expands a square bounding box `(south, west, north, east)` in degrees, scaling
+     longitude by cos(latitude) because meridians converge toward the poles.
+2. Digital Elevation Model / DEM (`build_heightmap`):
+   - Downloads AWS Terrarium slippy-map XYZ PNG tiles (Web Mercator / EPSG:3857).
+   - Decodes 24-bit fixed-point RGB values into physical meters.
+   - Clamps sea-level & shallow coastal noise (`<= 1.5 m`) to 0 and normalizes ONLY
+     land (`> 1.5 m`) into 16-bit unsigned integers (`1..65535`) so deep bathymetry
+     never compresses land relief slopes.
+3. Vector Overlay (`build_overlay`):
+   - Posts the proven, fast single Overpass QL query (`out geom;`) for water `way`s,
+     named rivers, major highways, towns, and peaks.
+   - Projects WGS84 `(lat, lon)` coordinates into Web Mercator `(x, y meters)` so every
+     vector feature aligns pixel-for-pixel with the stitched DEM raster.
+4. Headless Render (`main`):
+   - Writes `meta.json` and launches Blender Cycles in background mode.
 """
 
 import argparse
@@ -41,10 +47,19 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 
 
 # ---------------------------------------------------------------------------
-# Coordinate & Web Mercator Tile Helpers
+# Coordinate & Web Mercator Projection Helpers
 # ---------------------------------------------------------------------------
 def latlon_to_tile(lat: float, lon: float, z: int) -> tuple[int, int]:
-    """Convert WGS84 lat/lon (degrees) to integer XYZ slippy-map tile coordinates."""
+    """
+    Convert WGS84 spherical coordinates (lat, lon in degrees) into integer
+    slippy-map XYZ tile indices at zoom level `z`.
+
+    GIS Concept:
+    - Web Mercator partitions the globe into a 2^z × 2^z grid of 256×256 PNG tiles.
+    - X increases eastward (West = 0 -> East = 2^z - 1).
+    - Y increases southward (North Pole = 0 -> South Pole = 2^z - 1).
+    - `asinh(tan(lat))` matches the conformal projection used by AWS Terrarium and OSM.
+    """
     lat_rad = math.radians(lat)
     n = 2.0 ** z
     xtile = int((lon + 180.0) / 360.0 * n)
@@ -53,15 +68,22 @@ def latlon_to_tile(lat: float, lon: float, z: int) -> tuple[int, int]:
 
 
 def latlon_to_mercator(lat: float, lon: float) -> tuple[float, float]:
-    """Project WGS84 lat/lon (degrees) into Web Mercator meters (EPSG:3857)."""
-    r = 6378137.0
-    x = r * math.radians(lon)
-    y = r * math.log(math.tan(math.pi / 4.0 + math.radians(lat) / 2.0))
+    """
+    Project WGS84 (lat, lon in degrees) into Web Mercator meters (EPSG:3857).
+
+    Why we project vectors instead of plotting raw (lon, lat):
+    - At Seattle/Issaquah's latitude (~47.5° N), 1° of longitude is only ~67.6% as wide
+      as 1° of latitude. Plotting raw degrees on a Cartesian grid would squash the map
+      horizontally and misalign every lake, river, and city label against the DEM raster.
+    """
+    earth_radius_m = 6378137.0
+    x = earth_radius_m * math.radians(lon)
+    y = earth_radius_m * math.log(math.tan(math.pi / 4.0 + math.radians(lat) / 2.0))
     return x, y
 
 
 def pick_zoom_level(bbox_km: float) -> int:
-    """Pick a Terrarium zoom level balancing sharpness and tile count."""
+    """Choose a Terrarium zoom level balancing ground-sample distance vs. tile count."""
     if bbox_km <= 20:
         return 12
     if bbox_km <= 80:
@@ -77,13 +99,18 @@ def pick_zoom_level(bbox_km: float) -> int:
 # Step 1: Geocode Location & Build Bounding Box
 # ---------------------------------------------------------------------------
 def get_bbox(location: str, bbox_km: float) -> tuple[float, float, float, float]:
-    """Geocode `location` via Nominatim and return `(south, west, north, east)`."""
+    """
+    Geocode `location` via Nominatim and expand a square box of `bbox_km` around its centroid.
+    Returns `(south, west, north, east)` in WGS84 degrees.
+    """
     gdf = ox.geocode_to_gdf(location)
     centroid = gdf.geometry.iloc[0].centroid
     center_lat, center_lon = centroid.y, centroid.x
 
     half_km = bbox_km / 2.0
+    # 1° of latitude is nearly constant (~111.32 km everywhere on Earth).
     d_lat = half_km / 111.32
+    # 1° of longitude converges toward the poles, scaling by cos(latitude).
     d_lon = half_km / (111.32 * math.cos(math.radians(center_lat)))
 
     return (
@@ -99,8 +126,12 @@ def get_bbox(location: str, bbox_km: float) -> tuple[float, float, float, float]
 # ---------------------------------------------------------------------------
 def fetch_tile(args: tuple[int, int, int]) -> tuple[int, int, np.ndarray]:
     """
-    Download one 256x256 AWS Terrarium PNG tile and decode RGB channels into
-    physical elevation in meters: `(R * 256 + G + B / 256) - 32768`.
+    Download one 256×256 AWS Terrarium PNG tile and decode RGB into meters.
+
+    Terrarium Encoding:
+    - Packs a 24-bit fixed-point elevation value across the three 8-bit channels:
+        elevation_m = (R * 256 + G + B / 256) - 32768
+    - Gives ~4 mm vertical resolution spanning -32,768 m to +32,767 m.
     """
     z, x, y = args
     url = f"https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
@@ -116,12 +147,11 @@ def build_heightmap(
     south: float, west: float, north: float, east: float, z: int, out_path: str
 ) -> tuple[int, int, float, float]:
     """
-    Download all elevation tiles intersecting `(south, west, north, east)`, stitch them
-    onto a float32 canvas, crop to the exact bounding-box pixels, zero out ocean depth
-    without skewing land elevation, and write a 16-bit grayscale PNG (`out_path`).
+    Download intersecting DEM tiles, stitch them onto a float32 mosaic, crop to the
+    exact bounding-box pixel bounds, clamp sea-level noise, normalize land elevation
+    to 16-bit grayscale, and write `out_path`.
     """
-    # Step 1: Determine the integer tile index range covering the bounding box.
-    # Y increases southward in slippy-map tile coordinates, so `north` -> `y_min`.
+    # 1. Compute tile index bounds (Y increases southward, so `north` maps to `y_min`).
     x_min, y_min = latlon_to_tile(north, west, z)
     x_max, y_max = latlon_to_tile(south, east, z)
 
@@ -132,19 +162,19 @@ def build_heightmap(
     ]
     print(f"[DEM] Downloading {len(tile_coords)} Terrarium tiles at zoom {z}...", flush=True)
 
-    # Step 2: Allocate a blank float32 mosaic sized for the full grid of 256x256 tiles.
+    # 2. Allocate float32 mosaic canvas for the full grid of 256×256 tiles.
     nx = x_max - x_min + 1
     ny = y_max - y_min + 1
     canvas = np.zeros((ny * 256, nx * 256), dtype=np.float32)
 
-    # Step 3: Download tiles concurrently and paste each 256x256 patch into the mosaic.
+    # 3. Fetch tiles concurrently and blit each 256×256 patch into its mosaic slot.
     with ThreadPoolExecutor(max_workers=8) as ex:
         for x, y, elev in ex.map(fetch_tile, tile_coords):
             col = (x - x_min) * 256
             row = (y - y_min) * 256
             canvas[row : row + 256, col : col + 256] = elev
 
-    # Step 4: Crop the mosaic down to the exact sub-tile pixel coordinates of the bbox.
+    # 4. Crop mosaic down to exact sub-tile pixel coordinates of (south, west, north, east).
     def tile_to_px(lat: float, lon: float) -> tuple[int, int]:
         n = 2.0 ** z
         fx = (lon + 180.0) / 360.0 * n - x_min
@@ -160,13 +190,16 @@ def build_heightmap(
         max(0, px_left) : min(canvas.shape[1], px_right),
     ]
 
-    # Step 5: Zero out ocean bathymetry WITHOUT skewing land elevation.
-    # - Water pixels (<= 0.0 m) are set strictly to 0.
-    # - Land pixels (> 0.0 m) are normalized linearly using ONLY land min/max into
-    #   [1..65535] so offshore trenches never compress or shift land slopes.
+    # 5. Sea-level clamping + land-only 16-bit normalization:
+    #    - Why 1.5 m instead of 0.0 m? Terrarium coastal tiles contain tidal flats and
+    #      interpolation noise between +0.1 m and +1.5 m inside Puget Sound.
+    #    - Why normalize ONLY land pixels? Offshore bathymetry (-3900 m) would otherwise
+    #      compress all land elevations into the top 25% of the uint16 range.
+    #    - Why 16-bit (uint16)? 8-bit PNG only has 256 steps (causing stair-stepping
+    #      terraces on gentle hills); 16-bit gives 65,536 smooth steps.
     raw_min = float(np.nanmin(cropped))
     raw_max = float(np.nanmax(cropped))
-    land_mask = cropped > 0.0
+    land_mask = cropped > 1.5
 
     height_u16 = np.zeros_like(cropped, dtype=np.uint16)
     if np.any(land_mask):
@@ -174,6 +207,7 @@ def build_heightmap(
         land_max = float(np.nanmax(cropped[land_mask]))
         span = max(land_max - land_min, 1.0)
         norm_land = np.clip((cropped[land_mask] - land_min) / span, 0.0, 1.0)
+        # Reserve pixel value 0 strictly for water; map land across [1..65535].
         height_u16[land_mask] = (1.0 + norm_land * 65534.0).astype(np.uint16)
         min_elev, max_elev = land_min, land_max
     else:
@@ -181,13 +215,12 @@ def build_heightmap(
 
     print(
         f"[DEM] Land range: {min_elev:.1f} m to {max_elev:.1f} m "
-        f"(raw min: {raw_min:.1f} m; ocean zeroed)",
+        f"(raw min: {raw_min:.1f} m; <=1.5 m clamped to 0 for water)",
         flush=True,
     )
 
-    # Step 6: Save as 16-bit grayscale PNG (Pillow infers 'I;16' from uint16 array).
+    # 6. Save 16-bit single-channel grayscale PNG ('I;16' inferred from uint16 dtype).
     Image.fromarray(height_u16).save(out_path)
-
     return cropped.shape[1], cropped.shape[0], min_elev, max_elev
 
 
@@ -196,9 +229,8 @@ def build_heightmap(
 # ---------------------------------------------------------------------------
 def query_overpass_cached(ql: str, cache_dir: str = "cache") -> dict:
     """
-    Post Overpass QL directly with a compliant User-Agent, `out geom;` (avoids
-    expensive recursive node expansion), and local JSON caching. Empty responses
-    are never cached so transient server-side timeouts can be retried cleanly.
+    Post Overpass QL directly with a compliant User-Agent and local SHA-1 caching.
+    Never caches empty responses so transient server timeouts can be retried cleanly.
     """
     os.makedirs(cache_dir, exist_ok=True)
     cache_file = os.path.join(cache_dir, f"overpass_{hashlib.sha1(ql.encode()).hexdigest()}.json")
@@ -244,7 +276,14 @@ def build_overlay(
     bbox_km: float = 50.0,
     skip_osm: bool = False,
 ) -> None:
-    """Render rivers, highways, towns, and peaks to a pixel-aligned transparent PNG."""
+    """
+    Render OSM water polygons, rivers, highways, towns, and peaks to a transparent PNG.
+
+    Cartography Concept:
+    - Uses `zorder` layering so water sits beneath rivers, rivers beneath highways,
+      and labels on top with dark text halos (`patheffects.withStroke`) for readability
+      over both bright snow and dark valley shadows.
+    """
     merc_left, merc_bottom = latlon_to_mercator(south, west)
     merc_right, merc_top = latlon_to_mercator(north, east)
 
@@ -266,19 +305,20 @@ def build_overlay(
     place_rx = "city|town" if bbox_km > 100 else "city|town|village"
     bb = f"{south:.5f},{west:.5f},{north:.5f},{east:.5f}"
 
-    # Filter rivers to named ways and highways to motorway|trunk so dense metro boxes
-    # complete within Overpass time limits.
+    # Single proven Overpass QL query (matches cached fast response).
+    # `out geom;` embeds vertex coordinates directly on each way instead of forcing
+    # a second recursive node lookup on the server.
     ql = f"""
-        [out:json][timeout:55];
-        (
-        way["natural"="water"]({bb});
-        way["waterway"="river"]["name"]({bb});
-        way["highway"~"^(motorway|trunk)$"]({bb});
-        node["place"~"^({place_rx})$"]["name"]({bb});
-        node["natural"="peak"]["name"]({bb});
-        );
-        out geom;
-        """
+    [out:json][timeout:55];
+    (
+      way["natural"="water"]({bb});
+      way["waterway"="river"]["name"]({bb});
+      way["highway"~"^(motorway|trunk)$"]({bb});
+      node["place"~"^({place_rx})$"]["name"]({bb});
+      node["natural"="peak"]["name"]({bb});
+    );
+    out geom;
+    """
 
     try:
         data = query_overpass_cached(ql)
@@ -300,7 +340,7 @@ def build_overlay(
                 continue
             xs, ys = zip(*coords)
             if tags.get("natural") == "water" and len(coords) >= 3:
-                ax.fill(xs, ys, color="#1d4ed8", alpha=0.85, zorder=2)
+                ax.fill(xs, ys, color="#1d4ed8", alpha=0.90, edgecolor="none", zorder=2)
             elif tags.get("waterway") == "river":
                 ax.plot(xs, ys, color="#3b82f6", linewidth=1.3, alpha=0.9, zorder=3)
             elif "highway" in tags:
@@ -338,7 +378,7 @@ def build_overlay(
             zorder=6,
         )
 
-    # Sort peaks highest-first, deduplicate, and plot top 20
+    # Sort peaks highest-first so prominent summits win label priority
     peaks.sort(key=lambda item: item[0], reverse=True)
     seen_peaks = set()
     for _, px, py, name in peaks:
@@ -372,7 +412,7 @@ def build_overlay(
 # ---------------------------------------------------------------------------
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate a 3D Blender topographic map with OSM labels.")
-    parser.add_argument("--location", type=str, required=True, help="e.g. 'Issaquah, WA' or 'British Columbia'")
+    parser.add_argument("--location", type=str, required=True, help="e.g. 'Issaquah, WA'")
     parser.add_argument("--bbox_km", type=float, default=60.0, help="Width/height of bounding box in km")
     parser.add_argument("--res", type=int, default=2048, help="Output image resolution (square pixels)")
     parser.add_argument("--out_dir", type=str, default="output_map", help="Directory for intermediates & final PNG")
@@ -383,7 +423,7 @@ def main() -> None:
         type=str,
         default="AUTO",
         choices=["AUTO", "OPTIX", "CUDA", "CPU"],
-        help="Blender Cycles render device (default: AUTO tries OPTIX/HIP/METAL/ONEAPI then CPU)",
+        help="Blender Cycles render device (default: AUTO tries OPTIX then CPU)",
     )
     parser.add_argument(
         "--blender_bin",
@@ -395,10 +435,7 @@ def main() -> None:
 
     blender_exe = shutil.which(args.blender_bin)
     if not blender_exe:
-        raise FileNotFoundError(
-            f"Could not find Blender executable '{args.blender_bin}'. "
-            "Install it or pass `--blender_bin /path/to/blender`."
-        )
+        raise FileNotFoundError(f"Could not find Blender executable '{args.blender_bin}'.")
 
     os.makedirs(args.out_dir, exist_ok=True)
     heightmap_path = os.path.abspath(os.path.join(args.out_dir, "heightmap.png"))
