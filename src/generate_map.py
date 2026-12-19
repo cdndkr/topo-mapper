@@ -192,7 +192,7 @@ def build_heightmap(
 
     # 5. Sea-level clamping + land-only 16-bit normalization:
     #    - Why 1.5 m instead of 0.0 m? Terrarium coastal tiles contain tidal flats and
-    #      interpolation noise between +0.1 m and +1.5 m inside Puget Sound.
+    #      interpolation noise between +0.1 m and +1.5 m.
     #    - Why normalize ONLY land pixels? Offshore bathymetry (-3900 m) would otherwise
     #      compress all land elevations into the top 25% of the uint16 range.
     #    - Why 16-bit (uint16)? 8-bit PNG only has 256 steps (causing stair-stepping
