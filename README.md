@@ -14,15 +14,35 @@ These compact previews were made from the Bellevue-area outputs in `output_map/`
 The original generated files, including Blender debug passes, are written to
 `output_map/` when the project runs.
 
-| 1. Elevation data | 2. Cartographic overlay |
-| --- | --- |
-| ![Grayscale 16-bit elevation heightmap; water is black and land relief is brighter](docs/images/heightmap.png) | ![Transparent OpenStreetMap overlay with waterways, roads, towns, and peak labels](docs/images/osm-overlay.png) |
-| A normalized height field: zero marks water, and brighter land pixels encode higher elevation. Blender reads this as data, not as a color image. | A pixel-aligned vector layer. Its colors and label halos are chosen to stay legible over the terrain. |
+<table>
+  <tr>
+    <th width="50%">1. Elevation data</th>
+    <th width="50%">2. Cartographic overlay</th>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/images/heightmap.png" width="100%" alt="Grayscale 16-bit elevation heightmap; water is black and land relief is brighter"></td>
+    <td width="50%"><img src="docs/images/osm-overlay.png" width="100%" alt="Transparent OpenStreetMap overlay with waterways, roads, towns, and peak labels"></td>
+  </tr>
+  <tr>
+    <td valign="top">A normalized height field: zero marks water, and brighter land pixels encode higher elevation. Blender reads this as data, not as a color image.</td>
+    <td valign="top">A pixel-aligned vector layer. Its colors and label halos are chosen to stay legible over the terrain.</td>
+  </tr>
+</table>
 
-| 3. Shader composite before lighting | 4. Final Cycles render |
-| --- | --- |
-| ![Unlit composite of hypsometric terrain colors, water, and the OSM overlay](docs/images/shader-composite.jpg) | ![Final shaded-relief topographic map of the Bellevue and Seattle area](docs/images/final-map.jpg) |
-| The shader combines a land-elevation color ramp, a water mask, and the transparent map overlay. | Blender displaces a subdivided plane with the heightmap, then Cycles renders it with directional sunlight and soft world fill. |
+<table>
+  <tr>
+    <th width="50%">3. Shader composite before lighting</th>
+    <th width="50%">4. Final Cycles render</th>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/images/shader-composite.jpg" width="100%" alt="Unlit composite of hypsometric terrain colors, water, and the OSM overlay"></td>
+    <td width="50%"><img src="docs/images/final-map.jpg" width="100%" alt="Final shaded-relief topographic map of the Bellevue and Seattle area"></td>
+  </tr>
+  <tr>
+    <td valign="top">The shader combines a land-elevation color ramp, a water mask, and the transparent map overlay.</td>
+    <td valign="top">Blender displaces a subdivided plane with the heightmap, then Cycles renders it with directional sunlight and soft world fill.</td>
+  </tr>
+</table>
 
 ## What the pipeline teaches
 
