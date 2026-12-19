@@ -1,59 +1,101 @@
 # Topo Mapper
 
-Topo Mapper generates a shaded-relief topographic map for a named location. It
-downloads elevation tiles, adds selected OpenStreetMap features as a transparent
-overlay, then renders a displaced terrain surface with Blender.
+Topo Mapper is a learning project for exploring **cartography and 3D rendering**
+as one end-to-end pipeline. It follows a place from geographic coordinates,
+elevation, and map features through raster processing and cartographic styling
+to a displaced, lit terrain render in Blender.
+
+The goal is to make the transformations visible and understandable, not to hide
+them behind a black-box map service.
+
+## A visual tour
+
+These compact previews were made from the Bellevue-area outputs in `output_map/`.
+The original generated files, including Blender debug passes, are written to
+`output_map/` when the project runs.
+
+| 1. Elevation data | 2. Cartographic overlay |
+| --- | --- |
+| ![Grayscale 16-bit elevation heightmap; water is black and land relief is brighter](docs/images/heightmap.png) | ![Transparent OpenStreetMap overlay with waterways, roads, towns, and peak labels](docs/images/osm-overlay.png) |
+| A normalized height field: zero marks water, and brighter land pixels encode higher elevation. Blender reads this as data, not as a color image. | A pixel-aligned vector layer. Its colors and label halos are chosen to stay legible over the terrain. |
+
+| 3. Shader composite before lighting | 4. Final Cycles render |
+| --- | --- |
+| ![Unlit composite of hypsometric terrain colors, water, and the OSM overlay](docs/images/shader-composite.jpg) | ![Final shaded-relief topographic map of the Bellevue and Seattle area](docs/images/final-map.jpg) |
+| The shader combines a land-elevation color ramp, a water mask, and the transparent map overlay. | Blender displaces a subdivided plane with the heightmap, then Cycles renders it with directional sunlight and soft world fill. |
+
+## What the pipeline teaches
+
+### Cartography and geospatial data
+
+- Geocoding a place, building a bounding box, and converting between WGS84 and
+  Web Mercator.
+- Converting XYZ Terrarium elevation tiles into a cropped 16-bit heightmap.
+- Keeping raster and vector layers aligned in the same map projection.
+- Using a water mask, hypsometric colors, layer order, and label halos to build
+  visual hierarchy.
+
+### 3D rendering
+
+- Treating an image texture as linear height data (`Non-Color`) rather than
+  display color.
+- Connecting texture, displacement, color-ramp, mask, and alpha-compositing
+  nodes in a Blender material.
+- Building terrain geometry, framing it with an orthographic camera, and
+  shaping relief with directional light and Cycles path tracing.
+- Comparing intermediate shader passes with the final lit render. Blender saves
+  `debug_1_water_mask.png` through `debug_4_albedo_with_overlay.png` alongside
+  the final output.
 
 ## Requirements
 
 - Python 3.9 or newer
 - Blender 5.0 or newer, available as `blender` on your `PATH`
-- An internet connection for geocoding and map data
+- An internet connection for geocoding, elevation tiles, and OpenStreetMap data
 
-Install the Python dependencies in a virtual environment from the repository
-root:
+Create a Python virtual environment from the repository root and install the
+Python dependencies:
 
 ```bash
 python3 -m venv .venv-topo-mapper
 source .venv-topo-mapper/bin/activate
 python -m pip install --upgrade pip
-python -m pip install geopandas matplotlib numpy osmnx pillow requests shapely
+python -m pip install matplotlib numpy osmnx pillow requests
 ```
 
-## Generate a map
+## Run the pipeline
 
-Run the command from `src` so the script can find `render_blender.py`:
+From the repository root:
 
 ```bash
-cd src
-python generate_map.py \
-  --location "Issaquah, WA" \
+python src/generate_map.py \
+  --location "Bellevue, WA" \
   --bbox_km 60 \
   --res 2048 \
-  --out_dir ../output_map \
+  --out_dir output_map \
   --z_scale 2.5
 ```
 
-The generated files are written to `output_map/`:
+The main outputs are `heightmap.png`, `overlay.png`, `meta.json`, the four
+`debug_*.png` shader previews, and `final_map.png`. Use
+`python src/generate_map.py --help` to see all options, including the render
+device and `--skip_osm` for a terrain-only test.
 
-- `heightmap.png` — normalized elevation data used for terrain displacement
-- `overlay.png` — transparent roads, waterways, settlements, and peak labels
-- `meta.json` — parameters shared with the Blender renderer
-- `final_map.png` — rendered map
+## Data sources and attribution
 
-Run `python generate_map.py --help` from `src` to see the available options.
-
-## Data sources
-
-Elevation is fetched from AWS Open Data Terrarium tiles. Location lookup and
-map features use OpenStreetMap through OSMnx. Attribute OpenStreetMap
+Elevation comes from AWS Open Data Terrarium tiles. Geocoding and map features
+come from OpenStreetMap through OSMnx and Overpass. Attribute OpenStreetMap
 contributors when sharing generated maps; see
 [OpenStreetMap's copyright and license page](https://www.openstreetmap.org/copyright).
+The MIT license applies to this project's code; source data and generated map
+images remain subject to the terms of their respective data providers.
 
 ## Project layout
 
 ```text
 src/
-  generate_map.py    # Downloads data and creates the overlay
-  render_blender.py  # Builds and renders the 3D terrain in Blender
+  generate_map.py       # Geospatial processing and cartographic overlay
+  render_blender.py     # Blender scene, shader graph, and Cycles render
+docs/images/            # Previews used in this README
+output_map/             # Generated intermediates, debug passes, and final map
 ```
